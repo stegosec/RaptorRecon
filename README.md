@@ -4,20 +4,22 @@
 ![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go)
 ![Build Status](https://img.shields.io/github/actions/workflow/status/stegosec/RaptorRecon/release.yml?style=for-the-badge)
 
+📖 **Revisa el [CHANGELOG](CHANGELOG.md) para conocer las nuevas características (EASM), mejoras de rendimiento y fixes del último release (v1.0.1).**
+
 ---
 
-## ⚠️ Legal & Security Disclaimer
+## ⚠️ Aviso Legal y de Seguridad
 
 > [!CAUTION]
-> **Raptor Recon is designed strictly for defensive purposes, authorized security auditing, and internal Attack Surface Management (ASM).**
+> **Raptor Recon está diseñado estrictamente para propósitos defensivos, auditorías de seguridad autorizadas y Gestión de Superficie de Ataque (ASM) interna.**
 
-By downloading, installing, or using this software, you explicitly agree to the following terms:
+Al descargar, instalar o usar este software, aceptas explícitamente los siguientes términos:
 
-1. **Authorization Required:** You may only run Raptor Recon against networks, systems, and assets that you explicitly own or have verifiable, written permission to audit.
-2. **No Liability:** The authors, contributors, and maintainers of this project are not responsible or liable for any misuse, damage, data loss, or illegal activities caused by this tool.
-3. **Offensive Nature:** This tool generates active network traffic, interacts with remote services, and may trigger security controls (IDS/IPS/WAFs). Use in unauthorized environments is illegal and may result in prosecution.
+1. **Autorización Requerida:** Solo puedes ejecutar Raptor Recon contra redes, sistemas y activos que poseas explícitamente o para los cuales tengas permiso verificable y por escrito para auditar.
+2. **Sin Responsabilidad:** Los autores, contribuyentes y mantenedores de este proyecto no son responsables de ningún mal uso, daño, pérdida de datos o actividades ilegales causadas por esta herramienta.
+3. **Naturaleza Ofensiva:** Esta herramienta genera tráfico de red activo, interactúa con servicios remotos y puede disparar controles de seguridad (IDS/IPS/WAFs). El uso en entornos no autorizados es ilegal y puede resultar en procesamiento penal.
 
-*Use responsibly. If you are unsure whether you have authorization to scan a target, do not proceed.*
+*Úsalo de forma responsable. Si no estás seguro de si tienes autorización para escanear un objetivo, no procedas.*
 
 ---
 
