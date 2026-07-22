@@ -268,10 +268,16 @@ func ExecuteL7Template(target string, tmpl rules.L7Template, timeout time.Durati
 			}
 
 		case rules.MatcherTypeRegex:
-			// Evaluación Regex — para protocolos de texto plano conocidos (SSH, Redis, HTTP…)
-			re, reErr := regexp.Compile(matcher.Value)
-			if reErr != nil {
-				continue
+			// HIGH-002: Usar el *regexp.Regexp pre-compilado en LoadL7Templates (path O(1)).
+			// Si CompiledRegex es nil (template cargado sin pre-compilar), compilar on-demand
+			// como fallback seguro. Un error de compilación on-demand simplemente no matchea.
+			re := matcher.CompiledRegex
+			if re == nil {
+				var reErr error
+				re, reErr = regexp.Compile(matcher.Value)
+				if reErr != nil {
+					continue // Regex inválida: no matchear, continuar con el siguiente matcher
+				}
 			}
 			if re.Match(responseBytes) {
 				matched = true

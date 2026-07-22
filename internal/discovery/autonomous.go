@@ -2,16 +2,18 @@ package discovery
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"math/big"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/raptor-recon/raptor/internal/proxy"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
-	"os"
-	"runtime"
 )
 
 // AutoDiscover realiza un mapeo autónomo de la red interna (Shadow IT Hunt)
@@ -364,17 +366,25 @@ func confirmDensity(ctx context.Context, cidr24 string, ports []int, timeout tim
 		return false
 	}
 
-	// Seleccionar 3 IPs aleatorias entre .2 y .253 (excluyendo .1, .100, .254)
+	// Seleccionar 3 IPs únicas entre .2 y .253 usando crypto/rand para distribución uniforme.
+	// Guardia de intentos máximos para evitar loop indefinido en secuencias degeneradas.
 	var targets []string
-	for len(targets) < 3 {
-		oct := time.Now().UnixNano() % 252 + 2 // 2 to 253
+	const maxAttempts = 30
+	attempts := 0
+	for len(targets) < 3 && attempts < maxAttempts {
+		attempts++
+		n, err := rand.Int(rand.Reader, big.NewInt(252))
+		if err != nil {
+			continue
+		}
+		oct := n.Int64() + 2 // rango: [2, 253]
 		if oct == 100 {
 			continue // Excluir la .100 que ya se usa en la prueba inicial
 		}
-		
+
 		candidate := fmt.Sprintf("%d.%d.%d.%d", ip[0], ip[1], ip[2], oct)
-		
-		// Evitar duplicados simples
+
+		// Evitar duplicados
 		duplicate := false
 		for _, t := range targets {
 			if t == candidate {
@@ -454,6 +464,13 @@ func icmpPing(ctx context.Context, ip string, timeout time.Duration) (bool, erro
 	}
 	defer c.Close()
 
+	// CRIT-004: SetDeadline ANTES de cualquier I/O sobre el socket.
+	// Si el deadline se pusiera después del WriteTo, existiría una ventana
+	// donde el contexto podría cancelarse y el socket quedaría colgado en ReadFrom.
+	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return false, err
+	}
+
 	wm := icmp.Message{
 		Type: ipv4.ICMPTypeEcho, Code: 0,
 		Body: &icmp.Echo{
@@ -471,11 +488,6 @@ func icmpPing(ctx context.Context, ip string, timeout time.Duration) (bool, erro
 	}
 
 	if _, err := c.WriteTo(wb, dst); err != nil {
-		return false, err
-	}
-
-	err = c.SetReadDeadline(time.Now().Add(timeout))
-	if err != nil {
 		return false, err
 	}
 

@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"io"
 	"time"
@@ -120,7 +121,12 @@ func WriteHTMLReport(w io.Writer, target string, version string, subnets []Subne
 		Subnets:      subnets,
 		PivotSummary: pivotSummary,
 	}
-	jsonData, _ := json.Marshal(raptorData)
+	// HIGH-001: Verificar el error de Marshal — si falla, el reporte HTML
+	// contendría un DataB64 vacío sin ningún aviso al operador.
+	jsonData, err := json.Marshal(raptorData)
+	if err != nil {
+		return fmt.Errorf("reporter: error serializando datos del reporte: %w", err)
+	}
 
 	// Codificar pivot summary por separado para renderizado independiente en JS
 	var pivotB64 string

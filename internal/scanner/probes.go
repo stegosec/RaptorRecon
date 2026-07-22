@@ -142,7 +142,14 @@ func probeTCP(conn net.Conn, port int, protocol string) []byte {
 
 	bufPtr := bufferPool.Get().(*[]byte)
 	buf := *bufPtr
-	defer bufferPool.Put(bufPtr)
+	defer func() {
+		// QA-011: Zeroing del buffer antes de retornarlo al pool.
+		// Previene que datos sensibles de una conexión anterior (banners, passwords en claro)
+		// aparezcan en la siguiente lectura si n < len(buf).
+		// clear() compila a memclr intrínseco en AMD64/ARM64: costo hardware mínimo.
+		clear(buf)
+		bufferPool.Put(bufPtr)
+	}()
 
 	// Primer intento: Leer banner de forma pasiva
 	n, err := targetConn.Read(buf)
@@ -308,7 +315,10 @@ func probeUDP(conn net.Conn, port int) []byte {
 
 	bufPtr := bufferPool.Get().(*[]byte)
 	buf := *bufPtr
-	defer bufferPool.Put(bufPtr)
+	defer func() {
+		clear(buf) // QA-011: Zeroing antes de reciclar
+		bufferPool.Put(bufPtr)
+	}()
 
 	n, err := conn.Read(buf)
 	if err != nil || n == 0 {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"gopkg.in/yaml.v3"
 )
@@ -32,8 +33,14 @@ const (
 
 // Matcher define cómo se evaluará la respuesta cruda del socket.
 type Matcher struct {
-	Type  MatcherType `yaml:"type"`  // "regex" (solo para texto) o "hex" (para bytes puros)
-	Value string      `yaml:"value"` // El patrón regex o la cadena hex esperada
+	Type  MatcherType    `yaml:"type"`  // "regex" | "hex" | "contains" | "starts_with"
+	Value string         `yaml:"value"` // El patrón regex o la cadena hex esperada
+
+	// CompiledRegex es el *regexp.Regexp pre-compilado al cargar el template.
+	// HIGH-002: Pre-compilar en LoadL7Templates elimina la compilación on-demand
+	// en ExecuteL7Template, que con 500 workers puede generar miles de compilaciones/segundo.
+	// Valor cero (nil) indica que se debe compilar al usar (fallback para compatibilidad).
+	CompiledRegex *regexp.Regexp `yaml:"-"` // "-" excluye del YAML (solo uso interno)
 }
 
 // DecodeHex convierte un string hexadecimal en un array de bytes puro para enviar por sockets.
@@ -80,6 +87,20 @@ func LoadL7Templates(dir string) ([]L7Template, error) {
 		
 		if tmpl.Severity == "" {
 			tmpl.Severity = SeverityInfo
+		}
+
+		// HIGH-002: Pre-compilar regexes al momento de carga del template.
+		// Esto amortiza el costo de compilación O(n) a una única vez en startup,
+		// en vez de compilar en cada llamada a ExecuteL7Template bajo 500 workers.
+		// Los matchers inválidos se registran con CompiledRegex=nil (fallback seguro).
+		for i := range tmpl.Matchers {
+			if tmpl.Matchers[i].Type == MatcherTypeRegex && tmpl.Matchers[i].Value != "" {
+				if re, reErr := regexp.Compile(tmpl.Matchers[i].Value); reErr == nil {
+					tmpl.Matchers[i].CompiledRegex = re
+				}
+				// Si la regex es inválida: CompiledRegex queda nil.
+				// l7_engine.go hará fallback a regexp.Compile on-demand y retornará sin match.
+			}
 		}
 
 		templates = append(templates, tmpl)

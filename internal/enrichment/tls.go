@@ -12,14 +12,15 @@ import (
 )
 
 // CheckTLS realiza un handshake TLS ligero usando la librería estándar de Go.
+// Acepta un ctx para respetar cancelaciones (Ctrl+C) y timeouts de la aplicación.
 // Acepta un proxy.ContextDialer opcional para enrutar la conexión TCP subyacente.
-func CheckTLS(host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
+func CheckTLS(ctx context.Context, host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
 	var findings []rules.Finding
 
 	addr := fmt.Sprintf("%s:%d", host, port)
 
-	// 1. Establecer conexión TCP subyacente (con soporte de proxy)
-	conn, err := dialWithProxy(context.Background(), addr, timeout, dialer)
+	// 1. Establecer conexión TCP subyacente (con soporte de proxy y cancelación)
+	conn, err := dialWithProxy(ctx, addr, timeout, dialer)
 	if err != nil {
 		return findings
 	}

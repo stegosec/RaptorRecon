@@ -27,12 +27,13 @@ func dialWithProxy(ctx context.Context, addr string, timeout time.Duration, dial
 }
 
 // CheckSMB evalúa el soporte de SMBv1 en el puerto 445 mediante un Negotiation Request nativo.
+// Acepta un ctx para respetar cancelaciones y timeouts de la aplicación.
 // Acepta un proxy.ContextDialer opcional para enrutar el tráfico a través de un proxy configurado.
-func CheckSMB(host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
+func CheckSMB(ctx context.Context, host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
 	var findings []rules.Finding
 	addr := fmt.Sprintf("%s:%d", host, port)
 
-	conn, err := dialWithProxy(context.Background(), addr, timeout, dialer)
+	conn, err := dialWithProxy(ctx, addr, timeout, dialer)
 	if err != nil {
 		return findings // Fallo de conexión o timeout (Degradación silenciosa)
 	}
@@ -95,12 +96,13 @@ func CheckSMB(host string, port int, timeout time.Duration, dialer proxy.Context
 }
 
 // CheckFTPAnonymous intenta un login anónimo pasivo en el puerto 21.
+// Acepta un ctx para respetar cancelaciones y timeouts de la aplicación.
 // Acepta un proxy.ContextDialer opcional para enrutar el tráfico a través de un proxy configurado.
-func CheckFTPAnonymous(host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
+func CheckFTPAnonymous(ctx context.Context, host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
 	var findings []rules.Finding
 	addr := fmt.Sprintf("%s:%d", host, port)
 
-	conn, err := dialWithProxy(context.Background(), addr, timeout, dialer)
+	conn, err := dialWithProxy(ctx, addr, timeout, dialer)
 	if err != nil {
 		return findings
 	}
@@ -166,12 +168,13 @@ func CheckFTPAnonymous(host string, port int, timeout time.Duration, dialer prox
 }
 
 // CheckRDP_NLA valida si el servidor RDP requiere NLA (Network Level Authentication).
+// Acepta un ctx para respetar cancelaciones y timeouts de la aplicación.
 // Acepta un proxy.ContextDialer opcional para enrutar el tráfico a través de un proxy configurado.
-func CheckRDP_NLA(host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
+func CheckRDP_NLA(ctx context.Context, host string, port int, timeout time.Duration, dialer proxy.ContextDialer) []rules.Finding {
 	var findings []rules.Finding
 	addr := fmt.Sprintf("%s:%d", host, port)
 
-	conn, err := dialWithProxy(context.Background(), addr, timeout, dialer)
+	conn, err := dialWithProxy(ctx, addr, timeout, dialer)
 	if err != nil {
 		return findings
 	}

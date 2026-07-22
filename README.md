@@ -4,6 +4,23 @@
 ![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go)
 ![Build Status](https://img.shields.io/github/actions/workflow/status/stegosec/RaptorRecon/release.yml?style=for-the-badge)
 
+---
+
+## ⚠️ Legal & Security Disclaimer
+
+> [!CAUTION]
+> **Raptor Recon is designed strictly for defensive purposes, authorized security auditing, and internal Attack Surface Management (ASM).**
+
+By downloading, installing, or using this software, you explicitly agree to the following terms:
+
+1. **Authorization Required:** You may only run Raptor Recon against networks, systems, and assets that you explicitly own or have verifiable, written permission to audit.
+2. **No Liability:** The authors, contributors, and maintainers of this project are not responsible or liable for any misuse, damage, data loss, or illegal activities caused by this tool.
+3. **Offensive Nature:** This tool generates active network traffic, interacts with remote services, and may trigger security controls (IDS/IPS/WAFs). Use in unauthorized environments is illegal and may result in prosecution.
+
+*Use responsibly. If you are unsure whether you have authorization to scan a target, do not proceed.*
+
+---
+
 **Raptor Recon** es el framework definitivo de escaneo de red y Attack Surface Management (ASM) construido para operaciones ofensivas de **StegoSec**. Diseñado para el caos del mundo real, Raptor combina la velocidad de la concurrencia nativa de Go con tácticas avanzadas de evasión, *Pivoting* asíncrono y heurística de Capa 7.
 
 Opera bajo el paradigma *Living Off the Land (LotL)*: **100% estático, Zero CGO, sin dependencias de Nmap o libpcap.** Simplemente haz *Drop & Go*.

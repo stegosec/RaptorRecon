@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,7 +106,36 @@ var (
 	
 	// Lifecycle
 	flagUpdate      = flag.Bool("update", false, "Actualizar Raptor Recon a la última versión disponible (GitHub Releases)")
+
+	// EASM Features (v1.1.0)
+	flagNVDApiKey   = flag.String("nvd-api-key", "", "API Key para NVD API 2.0 (multiplica x10 velocidad CVE)")
+	flagResume      = flag.Bool("resume", false, "Reanudar escaneo desde el estado anterior saltando descubrimiento")
+	flagSessionFile = flag.String("session-file", "raptor_session.json", "Archivo de sesión (Resume)")
 )
+
+// SessionState almacena el estado transaccional para pausar/reanudar el escáner (FEAT-003).
+type SessionState struct {
+	LiveIPs []string                         `json:"live_ips"`
+	HostMap map[string]*reporter.HostSummary `json:"host_map"`
+}
+
+// deduplicateFindings elimina hallazgos duplicados en memoria usando O(n) tiempo.
+// Clave única: Host:Port:RuleID (FEAT-006)
+func deduplicateFindings(findings []rules.Finding) []rules.Finding {
+	if len(findings) == 0 {
+		return findings
+	}
+	var deduped []rules.Finding
+	seen := make(map[string]struct{})
+	for _, f := range findings {
+		key := fmt.Sprintf("%s:%d:%s", f.Host, f.Port, f.RuleID)
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			deduped = append(deduped, f)
+		}
+	}
+	return deduped
+}
 
 // ──────────────────────────────────────────────
 // Punto de entrada
@@ -207,9 +237,12 @@ func main() {
 		target = *flagDomain
 	}
 
-	// Contexto cancelable (Ctrl+C limpio)
+	// Contexto cancelable (Ctrl+C limpio - FEAT-003)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	// FEAT-002: Configurar API Key de NVD si se proporciona
+	enrichment.SetNVDAPIKey(*flagNVDApiKey)
 
 	// Cargar reglas
 	rulesDir := *flagRulesDir
@@ -381,101 +414,132 @@ func main() {
 	}
 
 	// 1. Discovery (DNS + Ping Sweep)
-	// 'target' is already defined above, no need to redeclare it here
-	if *flagTarget != "" && !*flagAuto {
-		target = *flagTarget
-	} else if *flagDomain != "" && !*flagAuto {
-		target = *flagDomain
-	}
-
-	// Discovery agresivo: con timeout corto (200ms) para máxima velocidad de detección.
-	discoveryTimeout := 200 * time.Millisecond
-	
-	// Limitar Discovery para evitar ineficiencias matemáticas en Full-Port Scan (-p-)
-	var discoveryPorts []int
-	if len(ports) > 100 {
-		discoveryPorts = top100Ports()
-	} else {
-		for _, p := range ports {
-			if p.Protocol == "tcp" {
-				discoveryPorts = append(discoveryPorts, p.Port)
-			}
-		}
-	}
-	if len(discoveryPorts) == 0 {
-		// Fallback si el usuario solo pidió UDP
-		discoveryPorts = []int{80, 443}
-	}
-
-	if *flagProxy != "" && !*flagQuiet {
-		fmt.Println(styleWarning.Render(fmt.Sprintf("⚠  Enrutando todo el tráfico vía Proxy: %s", *flagProxy)))
-	}
-
-	var liveIPsChan <-chan string
-	statusChan := make(chan string, 1000)
-	// 'err' was already declared around line 145, just assign to it.
-
-	if *flagAuto {
-		if !*flagQuiet {
-			fmt.Println(styleInfo.Render("▶") + fmt.Sprintf(" Iniciando Shadow IT Hunt (Mapeo VPN / RFC1918) timeout %s...", discoveryTimeout))
-		}
-		liveIPsChan, err = discovery.AutoDiscover(ctx, discoveryPorts, *flagWorkers, discoveryTimeout, pDialer, statusChan)
-	} else {
-		if !*flagQuiet {
-			fmt.Println(styleInfo.Render("▶") + fmt.Sprintf(" Iniciando descubrimiento agresivo (%d puertos/host, timeout %s) para %s...", len(discoveryPorts), discoveryTimeout, target))
-		}
-		liveIPsChan, err = discovery.Discover(ctx, target, discoveryPorts, *flagWorkers, discoveryTimeout, pDialer, statusChan)
-	}
-	
-	if err != nil {
-		fmt.Println(styleError.Render("✖ Error en descubrimiento: ") + err.Error())
-		os.Exit(1)
-	}
-
-	// Consumir el canal de IPs vivas y el status ghost
+	// FEAT-003: Cargar estado previo si --resume está activado
 	var liveIPs []string
-	for {
-		select {
-		case ip, ok := <-liveIPsChan:
-			if !ok {
-				liveIPsChan = nil
-			} else {
-				liveIPs = append(liveIPs, ip)
+	hostMap := make(map[string]*reporter.HostSummary)
+	resumeActive := false
+
+	if *flagResume {
+		if !*flagQuiet {
+			fmt.Println(styleInfo.Render("▶") + " Restaurando sesión desde " + *flagSessionFile)
+		}
+		b, err := os.ReadFile(*flagSessionFile)
+		if err == nil {
+			var sess SessionState
+			if err := json.Unmarshal(b, &sess); err == nil {
+				liveIPs = sess.LiveIPs
+				if sess.HostMap != nil {
+					hostMap = sess.HostMap
+				}
+				resumeActive = true
 				if !*flagQuiet {
-					// Muestra rápidamente la IP que se acaba de encontrar y aumenta el contador, en la misma línea
-					fmt.Printf("\r\033[K  [*] Evaluando: %s | Activos: %s", styleSuccess.Render(ip), styleSuccess.Render(fmt.Sprintf("%d", len(liveIPs))))
+					fmt.Println(styleSuccess.Render("✓") + fmt.Sprintf(" Sesión restaurada: %d IPs, %d hosts.", len(liveIPs), len(hostMap)))
+				}
+			} else {
+				fmt.Println(styleError.Render("✖ Error al parsear sesión: ") + err.Error())
+				os.Exit(1)
+			}
+		} else {
+			fmt.Println(styleError.Render("✖ Error al leer archivo de sesión: ") + err.Error())
+			os.Exit(1)
+		}
+	}
+
+	if !resumeActive {
+		// 'target' is already defined above, no need to redeclare it here
+		if *flagTarget != "" && !*flagAuto {
+			target = *flagTarget
+		} else if *flagDomain != "" && !*flagAuto {
+			target = *flagDomain
+		}
+
+		// Discovery agresivo: con timeout corto (200ms) para máxima velocidad de detección.
+		discoveryTimeout := 200 * time.Millisecond
+		
+		// Limitar Discovery para evitar ineficiencias matemáticas en Full-Port Scan (-p-)
+		var discoveryPorts []int
+		if len(ports) > 100 {
+			discoveryPorts = top100Ports()
+		} else {
+			for _, p := range ports {
+				if p.Protocol == "tcp" {
+					discoveryPorts = append(discoveryPorts, p.Port)
 				}
 			}
-		case ip, ok := <-statusChan:
-			if !ok {
-				statusChan = nil
-				continue
-			}
+		}
+		if len(discoveryPorts) == 0 {
+			// Fallback si el usuario solo pidió UDP
+			discoveryPorts = []int{80, 443}
+		}
+
+		if *flagProxy != "" && !*flagQuiet {
+			// MED-005: Redactar credenciales antes de mostrar la URL del proxy
+			fmt.Println(styleWarning.Render(fmt.Sprintf("⚠  Enrutando todo el tráfico vía Proxy: %s", redactProxyURL(*flagProxy))))
+		}
+
+		var liveIPsChan <-chan string
+		statusChan := make(chan string, 1000)
+
+		if *flagAuto {
 			if !*flagQuiet {
-				// Muestra el fantasma en gris tenue, en la misma línea
-				fmt.Printf("\r\033[K  [*] Evaluando: %s | Activos: %s", styleDim.Render(ip), styleSuccess.Render(fmt.Sprintf("%d", len(liveIPs))))
+				fmt.Println(styleInfo.Render("▶") + fmt.Sprintf(" Iniciando Shadow IT Hunt (Mapeo VPN / RFC1918) timeout %s...", discoveryTimeout))
+			}
+			liveIPsChan, err = discovery.AutoDiscover(ctx, discoveryPorts, *flagWorkers, discoveryTimeout, pDialer, statusChan)
+		} else {
+			if !*flagQuiet {
+				fmt.Println(styleInfo.Render("▶") + fmt.Sprintf(" Iniciando descubrimiento agresivo (%d puertos/host, timeout %s) para %s...", len(discoveryPorts), discoveryTimeout, target))
+			}
+			liveIPsChan, err = discovery.Discover(ctx, target, discoveryPorts, *flagWorkers, discoveryTimeout, pDialer, statusChan)
+		}
+		
+		if err != nil {
+			fmt.Println(styleError.Render("✖ Error en descubrimiento: ") + err.Error())
+			os.Exit(1)
+		}
+
+		// Consumir el canal de IPs vivas y el status ghost
+		for {
+			select {
+			case ip, ok := <-liveIPsChan:
+				if !ok {
+					liveIPsChan = nil
+				} else {
+					liveIPs = append(liveIPs, ip)
+					if !*flagQuiet {
+						fmt.Printf("\r\033[K  [*] Evaluando: %s | Activos: %s", styleSuccess.Render(ip), styleSuccess.Render(fmt.Sprintf("%d", len(liveIPs))))
+					}
+				}
+			case ip, ok := <-statusChan:
+				if !ok {
+					statusChan = nil
+					continue
+				}
+				if !*flagQuiet {
+					fmt.Printf("\r\033[K  [*] Evaluando: %s | Activos: %s", styleDim.Render(ip), styleSuccess.Render(fmt.Sprintf("%d", len(liveIPs))))
+				}
+			}
+			if liveIPsChan == nil {
+				break
 			}
 		}
-		if liveIPsChan == nil {
-			break
-		}
-	}
-	if !*flagQuiet {
-		fmt.Printf("\r\033[K") // Limpiar la línea al terminar
-	}
-
-	if len(liveIPs) == 0 {
 		if !*flagQuiet {
-			fmt.Println(styleWarning.Render("[-] No se encontraron hosts activos en el descubrimiento (Ping Sweep)."))
+			fmt.Printf("\r\033[K") // Limpiar la línea al terminar
 		}
-		return
+
+		if len(liveIPs) == 0 {
+			if !*flagQuiet {
+				fmt.Println(styleWarning.Render("[-] No se encontraron hosts activos en el descubrimiento (Ping Sweep)."))
+			}
+			return
+		}
+
+		if !*flagQuiet {
+			fmt.Println(styleSuccess.Render("✓") + fmt.Sprintf(" Hosts activos detectados: %d", len(liveIPs)))
+		}
 	}
 
-	if !*flagQuiet {
-		fmt.Println(styleSuccess.Render("✓") + fmt.Sprintf(" Hosts activos detectados: %d", len(liveIPs)))
-	}
 
-	hostMap := make(map[string]*reporter.HostSummary)
+
 	var validLiveIPs []string
 
 	for _, ip := range liveIPs {
@@ -483,6 +547,12 @@ func main() {
 			fmt.Printf("    Host activo: %s\n", ip)
 		}
 		
+		// Si estamos en resume y el host ya existe, saltar WAF check y solo añadirlo
+		if _, exists := hostMap[ip]; exists {
+			validLiveIPs = append(validLiveIPs, ip)
+			continue
+		}
+
 		// PRE-SCAN: WAF / TARPIT DETECTOR
 		if scanner.CheckWAF(ctx, ip, 800*time.Millisecond, pDialer) {
 			if !*flagQuiet {
@@ -516,6 +586,9 @@ func main() {
 
 	// Escanear y recolectar resultados
 	flushCallback := func(currentFindings []rules.Finding, currentResults []scanner.Result) {
+		// FEAT-006: Deduplicar hallazgos en memoria antes del volcado (O(n))
+		currentFindings = deduplicateFindings(currentFindings)
+
 		tmpHostMap := make(map[string]*reporter.HostSummary)
 		for _, ip := range liveIPs {
 			tmpHostMap[ip] = &reporter.HostSummary{IP: ip}
@@ -586,6 +659,9 @@ func main() {
 		hostMap[p.Host].Ports = append(hostMap[p.Host].Ports, reporter.PortSummary{Result: p})
 	}
 
+	// FEAT-006: Deduplicar los hallazgos globales antes de procesarlos
+	allFindings = deduplicateFindings(allFindings)
+
 	// Agrupar hallazgos estáticos
 	for _, f := range allFindings {
 		if _, ok := hostMap[f.Host]; !ok {
@@ -637,7 +713,17 @@ func main() {
 	}
 
 	if isCancelled && !*flagQuiet {
-		fmt.Println(styleWarning.Render("\n[!] Escaneo interrumpido por el usuario (Ctrl+C). Generando reporte parcial rápidamente..."))
+		fmt.Println(styleWarning.Render("\n[!] Escaneo interrumpido por el usuario (Ctrl+C). Guardando sesión y generando reporte parcial..."))
+		
+		// FEAT-003: Volcado transaccional de estado para --resume
+		sess := SessionState{
+			LiveIPs: liveIPs,
+			HostMap: hostMap,
+		}
+		if b, err := json.MarshalIndent(sess, "", "  "); err == nil {
+			_ = os.WriteFile(*flagSessionFile, b, 0644)
+			fmt.Println(styleSuccess.Render("✓") + " Sesión guardada en: " + *flagSessionFile + " (usa --resume para continuar)")
+		}
 	}
 
 	var hostSummaries []reporter.HostSummary
@@ -870,6 +956,19 @@ func parseAllowedL7(val string) []string {
 	return cleaned
 }
 
+// redactProxyURL elimina las credenciales de una URL de proxy antes de mostrarla.
+// Convierte "http://user:pass@host:port" en "http://***@host:port".
+func redactProxyURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw // Si no se puede parsear, devolver original sin modificar
+	}
+	if u.User != nil {
+		u.User = url.User("***") // Ocultar usuario Y contraseña
+	}
+	return u.String()
+}
+
 func runPivotPhase(ctx context.Context, hostMap map[string]*reporter.HostSummary, cfg pivot.Config, l7Dispatcher *scanner.L7Dispatcher) []reporter.PivotSummaryEntry {
 	var candidates []pivot.Candidate
 	for ip, hs := range hostMap {
@@ -898,14 +997,22 @@ func runPivotPhase(ctx context.Context, hostMap map[string]*reporter.HostSummary
 	var completedProxies int32
 	totalProxies := int32(len(candidates)) // #nosec G115 -- La cantidad de candidatos proxy será pequeña
 
+	// HIGH-004: El ticker necesita un canal de done para que su goroutine tenga lifetime acotado.
+	// Sin esto, la goroutine continuaría ejecutando después de pivotWg.Wait(), accediendo
+	// a variables potencialmente liberadas (use-after-return).
 	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-
+	tickerDone := make(chan struct{})
 	go func() {
-		for range ticker.C {
-			if !*flagQuiet {
-				c := atomic.LoadInt32(&completedProxies)
-				fmt.Printf("\r\033[K%s Evaluando Proxies y Pivotando [%d/%d]...", styleWarning.Render("↻"), c, totalProxies)
+		defer close(tickerDone)
+		for {
+			select {
+			case <-ticker.C:
+				if !*flagQuiet {
+					c := atomic.LoadInt32(&completedProxies)
+					fmt.Printf("\r\033[K%s Evaluando Proxies y Pivotando [%d/%d]...", styleWarning.Render("↻"), c, totalProxies)
+				}
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()
@@ -915,15 +1022,21 @@ func runPivotPhase(ctx context.Context, hostMap map[string]*reporter.HostSummary
 		go func(c pivot.Candidate) {
 			defer pivotWg.Done()
 			defer atomic.AddInt32(&completedProxies, 1)
-			
-			// Extraer TODOS los puertos directos conocidos de TODOS los hosts
-			directHostMap := make(map[string][]int)
-			if mu.TryLock() { mu.Unlock() } // Just a reminder that hostMap is safe here since we are after wait
+
+			// CRIT-001: Crear un snapshot inmutable de los puertos directos conocidos.
+			// Patrón share-nothing: la goroutine opera sobre su propia copia local,
+			// eliminando la necesidad de sincronización durante el loop de goroutines.
+			// El snapshot se toma con el mutex para proteger el read del hostMap.
+			mu.Lock()
+			directHostMap := make(map[string][]int, len(hostMap))
 			for ip, summary := range hostMap {
+				ports := make([]int, 0, len(summary.Ports))
 				for _, p := range summary.Ports {
-					directHostMap[ip] = append(directHostMap[ip], p.Port)
+					ports = append(ports, p.Port)
 				}
+				directHostMap[ip] = ports
 			}
+			mu.Unlock()
 
 			res, err := pivot.CheckAndPivot(ctx, c, directHostMap, cfg)
 			if err != nil || res == nil {
@@ -1020,6 +1133,10 @@ func runPivotPhase(ctx context.Context, hostMap map[string]*reporter.HostSummary
 		}(cand)
 	}
 	pivotWg.Wait()
+	// HIGH-004: Detener el ticker y esperar que la goroutine termine limpiamente
+	// antes de retornar para evitar accesos a variables ya liberadas.
+	ticker.Stop()
+	<-tickerDone
 	if !*flagQuiet {
 		fmt.Printf("\r\033[K") // Limpiar barra final
 	}
@@ -1096,9 +1213,9 @@ func runScan(ctx context.Context, engine *scanner.Engine, ruleSet *rules.RuleSet
 						var asyncFindings []rules.Finding
 						timeout := 3 * time.Second // Regla #1: Timeouts implacables
 
-						// Fase 3: TLS (con proxy propagado)
+						// Fase 3: TLS (con ctx y proxy propagados)
 						if isTLS || port == 443 || port == 8443 {
-							asyncFindings = append(asyncFindings, enrichment.CheckTLS(host, port, timeout, dialer)...)
+							asyncFindings = append(asyncFindings, enrichment.CheckTLS(ctx, host, port, timeout, dialer)...)
 						}
 
 						// Fase 4: Web Fuzzing & Tech (con proxy propagado al http.Transport)
@@ -1110,13 +1227,13 @@ func runScan(ctx context.Context, engine *scanner.Engine, ruleSet *rules.RuleSet
 
 						// Fase 5: Protocol Safe-Checks (con proxy propagado)
 						if port == 445 {
-							asyncFindings = append(asyncFindings, enrichment.CheckSMB(host, port, timeout, dialer)...)
+							asyncFindings = append(asyncFindings, enrichment.CheckSMB(ctx, host, port, timeout, dialer)...)
 						}
 						if port == 21 {
-							asyncFindings = append(asyncFindings, enrichment.CheckFTPAnonymous(host, port, timeout, dialer)...)
+							asyncFindings = append(asyncFindings, enrichment.CheckFTPAnonymous(ctx, host, port, timeout, dialer)...)
 						}
 						if port == 3389 {
-							asyncFindings = append(asyncFindings, enrichment.CheckRDP_NLA(host, port, timeout, dialer)...)
+							asyncFindings = append(asyncFindings, enrichment.CheckRDP_NLA(ctx, host, port, timeout, dialer)...)
 						}
 
 						// Fase 6: L7 Port-Triggered Execution
@@ -1127,9 +1244,13 @@ func runScan(ctx context.Context, engine *scanner.Engine, ruleSet *rules.RuleSet
 							asyncFindings = append(asyncFindings, l7Dispatcher.Dispatch(host, port, protocol, timeout, dialer)...)
 						}
 
-						// Enviar al canal
+						// HIGH-007: select evita bloqueo si asyncFindingsChan llega a su buffer de 1000.
 						for _, f := range asyncFindings {
-							asyncFindingsChan <- f
+							select {
+							case asyncFindingsChan <- f:
+							case <-ctx.Done():
+								return
+							}
 						}
 					}(r.Host, r.Port, svc, r.Protocol, strings.Contains(svc, "https") || strings.Contains(svc, "ssl"), pDialer)
 				}
@@ -1329,21 +1450,31 @@ func resolvePorts(spec string) []scanner.Target {
 		}
 		return targets
 	default:
+		// CRIT-003: Reemplazar fmt.Sscanf (ignora errores) por strconv.Atoi con
+		// validación estricta de rango [1, 65535]. Cualquier token no numérico o
+		// fuera de rango se descarta con log.Fatal en lugar de silenciarse.
 		for _, p := range strings.Split(spec, ",") {
 			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
 			protocol := "tcp"
+			rawPort := p
 			if strings.HasSuffix(strings.ToLower(p), "/udp") {
 				protocol = "udp"
-				p = strings.TrimSuffix(strings.ToLower(p), "/udp")
+				rawPort = p[:len(p)-4]
 			} else if strings.HasSuffix(strings.ToLower(p), "/tcp") {
 				protocol = "tcp"
-				p = strings.TrimSuffix(strings.ToLower(p), "/tcp")
+				rawPort = p[:len(p)-4]
 			}
-			var n int
-			_, _ = fmt.Sscanf(p, "%d", &n)
-			if n > 0 && n <= 65535 {
-				targets = append(targets, scanner.Target{Port: n, Protocol: protocol})
+			n, err := strconv.Atoi(rawPort)
+			if err != nil {
+				log.Fatalf("Puerto inválido %q: %v", rawPort, err)
 			}
+			if n < 1 || n > 65535 {
+				log.Fatalf("Puerto fuera de rango [1-65535]: %d", n)
+			}
+			targets = append(targets, scanner.Target{Port: n, Protocol: protocol})
 		}
 		if len(targets) == 0 {
 			log.Fatal("Lista de puertos vacía o inválida")

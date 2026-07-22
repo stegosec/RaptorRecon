@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/raptor-recon/raptor/internal/stealth"
@@ -291,8 +292,55 @@ type nvdResponse struct {
 	} `json:"vulnerabilities"`
 }
 
-// rate limit control
-var lastRequestTime time.Time
+// nvdRateLimiter serializa las peticiones a la NVD API 2.0 de forma thread-safe.
+// El mutex solo cubre la ventana crítica (read → sleep → write del timestamp);
+// el HTTP request ocurre fuera del lock para no serializar llamadas de red.
+type nvdRateLimiterT struct {
+	mu           sync.Mutex
+	lastRequest  time.Time
+	minInterval  time.Duration
+	apiKey       string
+}
+
+var nvdLimiter = &nvdRateLimiterT{
+	minInterval: 6 * time.Second, // NVD sin API key: 5 req / 30s → 6s gap
+}
+
+// SetNVDAPIKey configura la API Key de NVD y ajusta dinámicamente el límite de velocidad.
+// FEAT-002: Con API Key se permiten 50 peticiones / 30s (gap ~600ms).
+func SetNVDAPIKey(key string) {
+	nvdLimiter.mu.Lock()
+	defer nvdLimiter.mu.Unlock()
+	nvdLimiter.apiKey = key
+	if key != "" {
+		nvdLimiter.minInterval = 600 * time.Millisecond
+	} else {
+		nvdLimiter.minInterval = 6 * time.Second
+	}
+}
+
+// wait bloquea hasta que haya pasado el intervalo mínimo desde la última petición,
+// y retorna la apiKey almacenada para inyectarla en la petición de red.
+func (r *nvdRateLimiterT) wait() string {
+	r.mu.Lock()
+	elapsed := time.Since(r.lastRequest)
+	var sleepFor time.Duration
+	if elapsed < r.minInterval {
+		sleepFor = r.minInterval - elapsed
+	}
+	// Marcamos el timestamp ANTES de soltar el lock para que otra goroutine
+	// que entre justo ahora lea un valor ya actualizado y espere su turno.
+	r.lastRequest = time.Now().Add(sleepFor)
+	apiKey := r.apiKey
+	r.mu.Unlock()
+
+	// El sleep ocurre FUERA del lock: no bloqueamos a otras goroutines durante la espera.
+	if sleepFor > 0 {
+		time.Sleep(sleepFor)
+	}
+
+	return apiKey
+}
 
 // LookupCVEs busca CVEs asociados a un banner de servicio.
 //
@@ -347,15 +395,12 @@ func queryCVEsForService(svc ServiceID) []CVE {
 	return queryNVDAPI(apiURL)
 }
 
-// queryNVDAPI ejecuta una petición contra la NVD API 2.0 con rate limiting
+// queryNVDAPI ejecuta una petición contra la NVD API 2.0 con rate limiting thread-safe
 // y retorna los CVEs parseados de la respuesta.
 func queryNVDAPI(apiURL string) []CVE {
-	// Enforce rate limit (NVD public API: 5 requests / 30 seconds → 6s delay)
-	timeSinceLast := time.Since(lastRequestTime)
-	if timeSinceLast < 6*time.Second {
-		time.Sleep((6 * time.Second) - timeSinceLast)
-	}
-	lastRequestTime = time.Now()
+	// Esperar el turno de rate limit de forma thread-safe.
+	// El método wait() gestiona el mutex internamente con scope mínimo y retorna la key.
+	apiKey := nvdLimiter.wait()
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	req, err := http.NewRequest("GET", apiURL, nil)
@@ -365,6 +410,9 @@ func queryNVDAPI(apiURL string) []CVE {
 
 	// Rotación de User-Agent para evadir WAFs
 	req.Header.Set("User-Agent", stealth.RandomUserAgent())
+	if apiKey != "" {
+		req.Header.Set("apiKey", apiKey)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
