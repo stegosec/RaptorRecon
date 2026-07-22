@@ -721,7 +721,7 @@ func main() {
 			HostMap: hostMap,
 		}
 		if b, err := json.MarshalIndent(sess, "", "  "); err == nil {
-			_ = os.WriteFile(*flagSessionFile, b, 0644)
+			_ = os.WriteFile(*flagSessionFile, b, 0600)
 			fmt.Println(styleSuccess.Render("✓") + " Sesión guardada en: " + *flagSessionFile + " (usa --resume para continuar)")
 		}
 	}
